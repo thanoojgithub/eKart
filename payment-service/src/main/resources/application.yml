@@ -1,0 +1,53 @@
+spring:
+  application:
+    name: payment-service
+  datasource:
+    url: ${EKART_DB_URL:jdbc:postgresql://localhost:5432/ekart_payment}
+    username: ${EKART_DB_USER:ekart}
+    password: ${EKART_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:10}
+      minimum-idle: 2
+  flyway:
+    enabled: true
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+        delivery.timeout.ms: 120000
+    consumer:
+      group-id: payment-service
+      enable-auto-commit: false
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      properties:
+        isolation.level: read_committed
+    listener:
+      ack-mode: record
+      concurrency: ${KAFKA_CONCURRENCY:3}
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+server:
+  port: ${SERVER_PORT:8082}
+  shutdown: graceful
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: never
+ekart:
+  outbox:
+    batch-size: ${OUTBOX_BATCH_SIZE:5}
+    poll-interval: ${OUTBOX_POLL_INTERVAL_MS:1000}
+  payment:
+    poll-interval: ${PAYMENT_POLL_INTERVAL_MS:1000}

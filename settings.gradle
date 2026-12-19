@@ -1,0 +1,2 @@
+rootProject.name = 'ekart'
+include 'event-contracts', 'event-platform', 'order-service', 'payment-service', 'inventory-service', 'notification-service'

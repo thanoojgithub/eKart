@@ -1,0 +1,11 @@
+dependencies {
+    api project(':event-contracts')
+    api 'org.springframework:spring-context'
+    api 'org.springframework:spring-jdbc'
+    api 'org.springframework:spring-tx'
+    api 'org.springframework.kafka:spring-kafka'
+    api 'tools.jackson.core:jackson-databind'
+    api 'org.slf4j:slf4j-api'
+    api 'org.springframework.boot:spring-boot-starter-security'
+    api 'org.springframework.boot:spring-boot-starter-oauth2-resource-server'
+}

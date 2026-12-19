@@ -1,0 +1,132 @@
+name: eKart CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  EKART_DB_PASSWORD: ci-only-not-for-deployment
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Run unit tests and build service jars
+        run: bash ./gradlew clean test bootJar
+
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+
+      - name: Start local stack
+        run: docker compose up --build -d
+
+      - name: Verify order workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          wait_for_health() {
+            local url="$1"
+            for attempt in $(seq 1 90); do
+              if curl --silent --show-error --fail "$url" >/dev/null; then
+                return 0
+              fi
+              sleep 2
+            done
+            echo "Timed out waiting for $url" >&2
+            docker compose ps
+            docker compose logs --tail=100
+            return 1
+          }
+
+          wait_for_health http://localhost:8081/actuator/health/readiness
+          wait_for_health http://localhost:8082/actuator/health/readiness
+          wait_for_health http://localhost:8083/actuator/health/readiness
+          wait_for_health http://localhost:8084/actuator/health/readiness
+
+          accepted=$(curl --silent --show-error --fail \
+            -X POST http://localhost:8081/api/v1/orders \
+            -H 'Content-Type: application/json' \
+            -H 'Idempotency-Key: ci-order-success-0001' \
+            -d '{"customerEmail":"ci@example.com","sku":"SKU-001","quantity":2}')
+          order_id=$(jq -er '.orderId' <<<"$accepted")
+          test "$(jq -r '.status' <<<"$accepted")" = "PENDING"
+
+          replay=$(curl --silent --show-error --fail \
+            -X POST http://localhost:8081/api/v1/orders \
+            -H 'Content-Type: application/json' \
+            -H 'Idempotency-Key: ci-order-success-0001' \
+            -d '{"customerEmail":"ci@example.com","sku":"SKU-001","quantity":2}')
+          test "$(jq -er '.orderId' <<<"$replay")" = "$order_id"
+
+          conflict_status=$(curl --silent --show-error \
+            -o /dev/null -w '%{http_code}' \
+            -X POST http://localhost:8081/api/v1/orders \
+            -H 'Content-Type: application/json' \
+            -H 'Idempotency-Key: ci-order-success-0001' \
+            -d '{"customerEmail":"ci@example.com","sku":"SKU-001","quantity":3}')
+          test "$conflict_status" = "409"
+
+          status=""
+          for attempt in $(seq 1 60); do
+            status=$(curl --silent --show-error --fail \
+              "http://localhost:8081/api/v1/orders/$order_id" | jq -r '.status')
+            if [ "$status" = "COMPLETED" ] || [ "$status" = "FAILED" ]; then
+              break
+            fi
+            sleep 2
+          done
+          test "$status" = "COMPLETED"
+
+          stock=$(curl --silent --show-error --fail \
+            http://localhost:8083/api/v1/inventory/SKU-001 | jq -r '.available')
+          test "$stock" = "98"
+
+          rejected=$(curl --silent --show-error --fail \
+            -X POST http://localhost:8081/api/v1/orders \
+            -H 'Content-Type: application/json' \
+            -H 'Idempotency-Key: ci-order-rejected-0001' \
+            -d '{"customerEmail":"ci@example.com","sku":"SKU-001","quantity":101}')
+          rejected_id=$(jq -er '.orderId' <<<"$rejected")
+
+          status=""
+          for attempt in $(seq 1 60); do
+            status=$(curl --silent --show-error --fail \
+              "http://localhost:8081/api/v1/orders/$rejected_id" | jq -r '.status')
+            if [ "$status" = "FAILED" ] || [ "$status" = "COMPLETED" ]; then
+              break
+            fi
+            sleep 2
+          done
+          test "$status" = "FAILED"
+
+          stock_after_rejection=$(curl --silent --show-error --fail \
+            http://localhost:8083/api/v1/inventory/SKU-001 | jq -r '.available')
+          test "$stock_after_rejection" = "98"
+
+          simulated_notification=""
+          for attempt in $(seq 1 30); do
+            if docker compose logs notification-service 2>&1 | grep -q "Simulated notification"; then
+              simulated_notification="found"
+              break
+            fi
+            sleep 2
+          done
+          test "$simulated_notification" = "found"
+
+      - name: Stop stack and remove CI volumes
+        if: always()
+        run: docker compose down --volumes
