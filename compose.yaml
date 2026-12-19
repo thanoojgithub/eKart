@@ -195,6 +195,28 @@ services:
         max-size: 10m
         max-file: "5"
 
+  web-ui:
+    build:
+      context: .
+      dockerfile: docker/web-ui.Dockerfile
+      args:
+        VITE_AUTH_MODE: local
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      order-service:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      options:
+        max-size: 10m
+        max-file: "5"
+
 volumes:
   postgres-data:
   kafka-data:

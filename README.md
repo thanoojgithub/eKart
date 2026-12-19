@@ -15,6 +15,7 @@ another's databases.
 
 | Module | Responsibility |
 | --- | --- |
+| `web-ui` | React storefront, checkout form and asynchronous order-status pages |
 | `order-service` | Order API, server-side product catalog, idempotency, checkout state machine and outbox/inbox |
 | `inventory-service` | Stock reservation/release, inventory API and outbox/inbox |
 | `payment-service` | Durable authorization work queue, payment gateway boundary and outbox/inbox |
@@ -39,12 +40,14 @@ This Compose configuration is for local development:
 | `inventory-service` | Runs stock queries and Kafka consumers that reserve or release stock on port `8083`; it uses `ekart_inventory`. |
 | `payment-service` | Runs the Kafka consumer and durable payment-authorization worker on port `8082`; it uses `ekart_payment`. In the local profile its gateway approves authorizations for demonstration. |
 | `notification-service` | Runs the Kafka consumer and durable notification worker on port `8084`; it uses `ekart_notification`. In the local profile it records simulated deliveries in logs/database, not through an email or SMS provider. |
+| `web-ui` | Builds the React application and serves it with unprivileged Nginx on port `8080`. It proxies same-origin `/api/` requests to `order-service`; the published port is loopback-only. |
 
 All four application containers use the `local` Spring profile, wait for healthy
 PostgreSQL and Kafka dependencies, and expose their mapped ports only on the
 loopback interface. Each has a readiness health check. The application
-containers also run as a non-root user with a read-only root filesystem and a
-temporary `/tmp` filesystem.
+containers and the web UI run as non-root users with read-only root
+filesystems and a temporary `/tmp` filesystem. The UI health check is
+`/healthz`; Spring services use their readiness actuator endpoint.
 
 ### Kafka architecture and components
 
@@ -138,11 +141,13 @@ shipment and fulfillment are outside this application's current scope.
 | Language/runtime | Java 21 |
 | Application framework | Spring Boot 4.2.1 |
 | Build | Gradle 9.4.1 multi-project build |
+| Web UI | React 19, TypeScript 7, Vite 8, React Router and OIDC client |
 | Messaging | Apache Kafka 4.1.1 in local Compose; Spring Kafka managed by Spring Boot |
 | Persistence | PostgreSQL 17.5, Spring JDBC, HikariCP and Flyway |
 | API/security | Spring MVC, Jakarta Bean Validation, Spring Security OAuth2 Resource Server/JWT |
 | Operations | Spring Boot Actuator, Micrometer Prometheus registry, Docker Compose |
-| Tests | JUnit 5, Mockito and Spring Boot Test |
+| UI serving | Nginx in a non-root, read-only container; same-origin proxy to the order API |
+| Tests | JUnit 5, Mockito, Spring Boot Test, Vitest and Testing Library |
 
 ## Run flow
 
@@ -195,10 +200,19 @@ An order that cannot reserve stock reaches terminal order status `FAILED` (with
 an inventory rejection); its stock is not decremented and payment is not
 requested.
 
+The Compose storefront is available at [http://localhost:8080](http://localhost:8080).
+It fetches product SKUs and prices from the order service, submits only SKU and
+quantity (plus the local-demo email), and follows the returned order reference
+until the state is terminal. A completed page states that payment is authorized,
+not captured. The UI's API calls are same-origin through Nginx; the catalog is
+public for browsing, while production order creation and reads use the configured
+OIDC access token.
+
 ### HTTP endpoints
 
 | Service | Endpoint | Purpose |
 | --- | --- | --- |
+| Order | `GET /api/v1/catalog` | List active SKUs and server-owned unit prices; public for storefront browsing |
 | Order | `POST /api/v1/orders` | Submit a checkout; requires `Idempotency-Key` |
 | Order | `GET /api/v1/orders/{orderId}` | Read order status and server-calculated amount |
 | Inventory | `GET /api/v1/inventory/{sku}` | Read available stock |
@@ -206,7 +220,9 @@ requested.
 | All services | `/actuator/prometheus` | Prometheus metrics |
 
 Compose binds HTTP ports to loopback: order `8081`, payment `8082`, inventory
-`8083`, notification `8084`. The Kafka host listener is `localhost:9092`.
+`8083`, notification `8084`, and the storefront `8080`. The Kafka host listener
+is `localhost:9092`. Open `http://localhost:8080` after the `web-ui` container is
+healthy.
 
 Outside the local profile, the order API requires JWT scopes: `orders:write` for
 creation and `orders:read` for reads. The JWT subject owns the order and a
@@ -223,6 +239,40 @@ Run the following commands from the repository root in PowerShell.
 ```powershell
 .\gradlew.bat clean test bootJar
 ```
+
+Run the frontend checks from PowerShell in the repository root:
+
+```powershell
+Push-Location .\web-ui
+npm.cmd ci
+npm.cmd test
+npm.cmd run lint
+$env:VITE_AUTH_MODE = "local"
+npm.cmd run build
+Remove-Item Env:VITE_AUTH_MODE
+Pop-Location
+```
+
+The local Vite development server is available with `npm.cmd run dev` from
+`web-ui`; it proxies `/api/` to `http://127.0.0.1:8081`. The local Compose image
+explicitly uses demo-only local authentication. Production builds must set
+`VITE_AUTH_MODE=oidc`, `VITE_OIDC_AUTHORITY`, and `VITE_OIDC_CLIENT_ID` at build
+time. These are public browser settings, not secrets. Configure the OIDC client
+with the deployed UI URL as its redirect and logout URI, and configure the
+backend issuer, audience and required scopes to match. For example:
+
+```powershell
+docker build `
+    -f docker/web-ui.Dockerfile `
+    --build-arg VITE_AUTH_MODE=oidc `
+    --build-arg VITE_OIDC_AUTHORITY=https://identity.example.com `
+    --build-arg VITE_OIDC_CLIENT_ID=ekart-browser `
+    -t ekart-web-ui:local .
+```
+
+The production image still needs TLS termination, a reachable OIDC provider and
+the production backend's security configuration; the local Compose profile is
+not a production identity setup.
 
 The checked-in wrapper downloads Gradle 9.4.1 and verifies the configured
 distribution checksum. An installed Gradle 9.4.1 can also be used:
@@ -288,6 +338,10 @@ database and broker data**, use `docker compose down --volumes`.
 
 The unit tests cover:
 
+- Catalog API ordering and active-product selection; UI catalog parsing, order
+  payloads and idempotency headers.
+- Storefront checkout data, verified-email gating, idempotent retry after an
+  ambiguous network result, and order-status polling/authorization messaging.
 - Server-side price calculation, unknown SKU rejection, idempotency conflicts and
   customer ownership checks.
 - JWT identity handling and rejection of requests without a verified email.
@@ -301,8 +355,9 @@ The unit tests cover:
 - Production configuration rejecting a missing OIDC issuer, unverified database
   TLS and plaintext Kafka.
 
-The GitHub Actions workflow also builds and runs a Docker Compose end-to-end
-scenario. It checks service readiness, accepted order creation and catalog price,
+The GitHub Actions workflow also tests, lints and builds the web UI, then builds
+and runs a Docker Compose end-to-end scenario. It checks backend and UI health,
+the same-origin catalog proxy, accepted order creation and catalog price,
 idempotent replay, HTTP `409` for conflicting reuse, eventual order completion,
 inventory decrement, insufficient-stock failure without stock decrement, and a
 simulated notification.
