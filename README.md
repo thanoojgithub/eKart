@@ -1,4 +1,5 @@
 # eKart
+<<<<<<< HEAD
 
 eKart is a Java 21 / Spring Boot 4.2.1 event-driven commerce starter, organized as
 four independently deployable services in one Gradle multi-project build. PostgreSQL
@@ -271,3 +272,6 @@ Before production deployment:
 Thus this repository is a runnable, production-oriented foundation with durable
 messaging patterns—not a substitute for provider, identity, security, and
 multi-zone operations decisions.
+=======
+eKart - Java 21, Spring Boot 4.2, Apache Kafka, PostgreSQL 15, Docker, Gradle 
+>>>>>>> efa1d4e519a34c498efcf3fd901c7585efdc79ca
