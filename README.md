@@ -26,23 +26,100 @@ The local Compose stack contains one Kafka broker and one PostgreSQL server with
 four separate databases: `ekart_order`, `ekart_inventory`, `ekart_payment` and
 `ekart_notification`.
 
-The event sequence for a checkout is:
+### Local Compose services
 
-1. `order-service` validates the request, calculates price from its own catalog,
-   and commits a `PENDING` order with an `OrderPlaced` outbox event.
-2. The outbox relay publishes `OrderPlaced`. `inventory-service` consumes it,
-   conditionally reserves stock, and publishes either `InventoryReserved` or
-   `InventoryRejected`.
-3. Only after `InventoryReserved`, `order-service` requests payment authorization.
-   An inventory rejection fails the order without requesting payment.
-4. `payment-service` durably queues the authorization request. A separate worker
-   calls the configured gateway and publishes `PaymentAuthorized` or
-   `PaymentDeclined`.
-5. The order becomes `COMPLETED` after stock is reserved and payment is
-   authorized. A definite payment decline fails the order and requests inventory
-   release.
-6. `notification-service` queues terminal order events and dispatches them through
-   its configured sender.
+The following describes the containers declared in [compose.yaml](compose.yaml).
+This Compose configuration is for local development:
+
+| Compose service | What it does |
+| --- | --- |
+| `postgres` | Runs PostgreSQL 17.5 and initializes the four service databases on a new data volume. Database files persist in `postgres-data`; the container is checked with `pg_isready`. No PostgreSQL host port is published. |
+| `kafka` | Runs Apache Kafka 4.1.1 as a single-node KRaft broker/controller. Applications connect over the Compose network at `kafka:9092`; host tools use `localhost:9092`, bound to loopback. Broker data persists in `kafka-data`. This is not a replicated production cluster. |
+| `order-service` | Runs the order HTTP API, catalog pricing, idempotency and checkout state machine on port `8081`; it uses `ekart_order`. |
+| `inventory-service` | Runs stock queries and Kafka consumers that reserve or release stock on port `8083`; it uses `ekart_inventory`. |
+| `payment-service` | Runs the Kafka consumer and durable payment-authorization worker on port `8082`; it uses `ekart_payment`. In the local profile its gateway approves authorizations for demonstration. |
+| `notification-service` | Runs the Kafka consumer and durable notification worker on port `8084`; it uses `ekart_notification`. In the local profile it records simulated deliveries in logs/database, not through an email or SMS provider. |
+
+All four application containers use the `local` Spring profile, wait for healthy
+PostgreSQL and Kafka dependencies, and expose their mapped ports only on the
+loopback interface. Each has a readiness health check. The application
+containers also run as a non-root user with a read-only root filesystem and a
+temporary `/tmp` filesystem.
+
+### Kafka architecture and components
+
+The local `kafka` container is a single Apache Kafka 4.1.1 node configured in
+KRaft mode with both broker and controller roles; it does not use ZooKeeper.
+Compose configures three listeners:
+
+- `kafka:9092` is the plaintext listener used by application containers on the
+  Compose network.
+- `kafka:9093` is the controller/quorum listener used by the Kafka node itself;
+  it is not published to the host.
+- `localhost:9092` is the host-facing listener for local tools. Docker binds it
+  to `127.0.0.1`; it is not intended for remote access.
+
+Kafka data is kept in the `kafka-data` volume. Local topic auto-creation is
+enabled. Compose configures Kafka's internal offsets and transaction-state topics
+with replication factor one; application topics are auto-created using broker
+defaults. With only one broker, this local stack has no broker redundancy or
+production durability.
+
+The application uses these Kafka components:
+
+| Component | Role in eKart |
+| --- | --- |
+| Event envelope | Each JSON message includes `eventId`, `eventType`, `occurredAt` and a typed `payload`. |
+| Topic and event contracts | Topic names are versioned with `.v1`; shared event records are in `event-contracts`. |
+| Transactional outbox | A service stores its business update and outgoing event in its own PostgreSQL transaction. The relay leases pending rows, publishes them with the order ID as the Kafka key, and marks them published after broker acknowledgement. Failed sends are retried with backoff. |
+| Consumer groups and inbox | `order-service`, `inventory-service`, `payment-service` and `notification-service` use separate consumer groups. A consumer records the event ID in its database inbox in the same transaction as its business update to deduplicate redeliveries. |
+| Producer/consumer settings | Producers use string keys/JSON values, `acks=all` and Kafka producer idempotence. Consumers disable auto-commit, use `read_committed` isolation and acknowledge records after listener processing. Listener concurrency defaults to three and can be configured with `KAFKA_CONCURRENCY`. |
+| Listener error handling | Retryable listener failures receive a one-second backoff for three retries before Spring Kafka's dead-letter publisher handles them. Production deployments must provision, monitor and operate the dead-letter topics. |
+
+`acks=all` acknowledges writes according to the topic's in-sync replicas; in
+this single-broker local stack it does not provide broker failover or protect
+against loss of that broker. Kafka producer idempotence also does not make the
+entire database-to-Kafka workflow exactly-once. A crash after Kafka accepts an
+event but before its outbox row is marked published can cause a resend, which is
+why consumers use the inbox.
+
+### Kafka topics and checkout flow
+
+The `KafkaTopics` constants map the event path between services:
+
+| Topic | Publisher -> consumer | Purpose |
+| --- | --- | --- |
+| `ekart.order-placed.v1` | Order -> Inventory | Begin stock reservation |
+| `ekart.inventory-reserved.v1` | Inventory -> Order | Confirm stock reservation |
+| `ekart.inventory-rejected.v1` | Inventory -> Order | Report unavailable/unknown SKU or insufficient stock |
+| `ekart.payment-authorization-requested.v1` | Order -> Payment | Request authorization after reservation |
+| `ekart.payment-authorized.v1` | Payment -> Order | Report approved authorization |
+| `ekart.payment-declined.v1` | Payment -> Order | Report a definite authorization decline |
+| `ekart.inventory-release-requested.v1` | Order -> Inventory | Compensate a reserved order after payment decline |
+| `ekart.inventory-released.v1` | Inventory -> No current consumer | Report successful inventory compensation |
+| `ekart.order-completed.v1` | Order -> Notification | Queue an order-confirmation notification |
+| `ekart.order-failed.v1` | Order -> Notification | Queue an order-failure notification |
+
+The checkout crosses Kafka in this order:
+
+1. `order-service` validates the request, calculates price from its catalog and
+   commits the `PENDING` order plus an outbox row for `ekart.order-placed.v1`.
+2. `inventory-service` consumes that event, conditionally reserves stock and
+   publishes either `ekart.inventory-reserved.v1` or
+   `ekart.inventory-rejected.v1`.
+3. On reservation only, `order-service` writes
+   `ekart.payment-authorization-requested.v1`. An inventory rejection fails the
+   order without requesting payment.
+4. `payment-service` consumes the request into its durable work queue. A separate
+   worker calls the configured gateway outside the database transaction and
+   publishes `ekart.payment-authorized.v1` or `ekart.payment-declined.v1`.
+5. After reservation and authorization, `order-service` publishes
+   `ekart.order-completed.v1`. On a definite decline it fails the order and
+   publishes both `ekart.inventory-release-requested.v1` and
+   `ekart.order-failed.v1`; inventory releases the reservation and publishes
+   `ekart.inventory-released.v1`.
+6. `notification-service` consumes completed/failed events into its durable
+   queue, then invokes its configured sender asynchronously.
 
 The outbox makes a service's database change and event record atomic. Consumers
 deduplicate event IDs through an inbox. Delivery is at-least-once, not
