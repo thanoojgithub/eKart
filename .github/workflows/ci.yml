@@ -27,6 +27,9 @@ jobs:
       - name: Run unit tests and build service jars
         run: bash ./gradlew clean test bootJar
 
+      - name: Check dependency licenses
+        run: bash ./gradlew checkLicense --no-parallel
+
       - name: Validate Compose configuration
         run: docker compose config --quiet
 
