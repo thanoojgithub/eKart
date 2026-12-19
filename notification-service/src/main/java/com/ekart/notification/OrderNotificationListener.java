@@ -34,17 +34,17 @@ public class OrderNotificationListener {
             return;
         }
 
-        String orderId;
+        java.util.UUID orderId;
         String email;
         String template;
         if ("OrderCompleted".equals(envelope.eventType())) {
             OrderCompleted event = objectMapper.convertValue(envelope.payload(), OrderCompleted.class);
-            orderId = event.orderId().toString();
+            orderId = event.orderId();
             email = event.customerEmail();
             template = "ORDER_CONFIRMED";
         } else if ("OrderFailed".equals(envelope.eventType())) {
             OrderFailed event = objectMapper.convertValue(envelope.payload(), OrderFailed.class);
-            orderId = event.orderId().toString();
+            orderId = event.orderId();
             email = event.customerEmail();
             template = "ORDER_FAILED";
         } else {

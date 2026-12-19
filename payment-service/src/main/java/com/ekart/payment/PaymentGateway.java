@@ -5,8 +5,8 @@ import java.util.UUID;
 
 public interface PaymentGateway {
     /**
-     * The order ID is the stable provider idempotency key. Implementations must
-     * pass it to the provider so retried requests cannot create duplicate charges.
+     * Implementations must use {@code orderId} as the provider idempotency key.
+     * Calls may be retried after a timeout because the provider outcome may be unknown.
      */
     Authorization authorize(UUID orderId, BigDecimal amount, String currency);
 

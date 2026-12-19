@@ -42,7 +42,7 @@ class OrderNotificationListenerTest {
         verify(jdbcTemplate).update(
                 contains("INSERT INTO notification_log"),
                 eq(eventId),
-                eq(orderId.toString()),
+                eq(orderId),
                 eq("buyer@example.com"),
                 eq("ORDER_CONFIRMED"));
     }

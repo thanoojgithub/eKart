@@ -13,8 +13,7 @@ public class LocalLoggingNotificationSender implements NotificationSender {
 
     @Override
     public DeliveryResult send(UUID eventId, UUID orderId, String recipient, String template) {
-        LOGGER.info("Simulated notification {} for order {} using template {}",
-                eventId, orderId, template);
-        return DeliveryResult.simulate();
+        LOGGER.info("Simulated notification event={} order={} template={}", eventId, orderId, template);
+        return DeliveryResult.simulatedDelivery();
     }
 }

@@ -19,16 +19,22 @@ public class OutboxRelay {
     private final TransactionTemplate transactionTemplate;
     private final KafkaTemplate<String, String> kafkaTemplate;
     private final int batchSize;
+    private final int leaseSeconds;
 
     public OutboxRelay(
             JdbcTemplate jdbcTemplate,
             TransactionTemplate transactionTemplate,
             KafkaTemplate<String, String> kafkaTemplate,
-            @Value("${ekart.outbox.batch-size:5}") int batchSize) {
+            @Value("${ekart.outbox.batch-size:10}") int batchSize,
+            @Value("${ekart.outbox.lease-seconds:300}") int leaseSeconds) {
+        if (batchSize < 1 || leaseSeconds < 30) {
+            throw new IllegalArgumentException("Outbox batch size must be positive and lease at least 30 seconds");
+        }
         this.jdbcTemplate = jdbcTemplate;
         this.transactionTemplate = transactionTemplate;
         this.kafkaTemplate = kafkaTemplate;
         this.batchSize = batchSize;
+        this.leaseSeconds = Math.max(leaseSeconds, batchSize * 15 + 30);
     }
 
     @Scheduled(fixedDelayString = "${ekart.outbox.poll-interval:1000}")
@@ -51,9 +57,9 @@ public class OutboxRelay {
             for (OutboxRow row : selected) {
                 jdbcTemplate.update("""
                         UPDATE outbox_events
-                        SET lease_until = now() + interval '60 seconds'
+                        SET lease_until = now() + make_interval(secs => ?)
                         WHERE event_id = ?
-                        """, row.eventId());
+                        """, leaseSeconds, row.eventId());
             }
             return selected;
         });
@@ -76,16 +82,17 @@ public class OutboxRelay {
                     WHERE event_id = ?
                     """, row.eventId());
         } catch (Exception exception) {
-            LOGGER.error("Outbox publish failed for event {} on {}", row.eventId(), row.topic(), exception);
+            LOGGER.error("Outbox publish failed for event {} on {} ({})",
+                    row.eventId(), row.topic(), exception.getClass().getSimpleName());
             jdbcTemplate.update("""
                     UPDATE outbox_events
                     SET attempts = attempts + 1,
                         next_attempt_at = now() + make_interval(secs =>
                             LEAST(300, power(2, LEAST(attempts, 8))::integer)),
                         lease_until = NULL,
-                        last_error = left(?, 2000)
+                        last_error = ?
                     WHERE event_id = ?
-                    """, exception.toString(), row.eventId());
+                    """, exception.getClass().getSimpleName(), row.eventId());
         }
     }
 

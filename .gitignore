@@ -5,11 +5,20 @@
 *.iml
 .env
 *.log
+
+# Compiled class file
 *.class
+
+# Log file
+*.log
+
+# BlueJ files
 *.ctxt
+
+# Mobile Tools for Java (J2ME)
 .mtj.tmp/
-hs_err_pid*
-replay_pid*
+
+# Package Files #
 *.jar
 *.war
 *.nar
@@ -17,6 +26,10 @@ replay_pid*
 *.zip
 *.tar.gz
 *.rar
+
+# virtual machine crash logs, see http://www.java.com/en/download/help/error_hotspot.xml
+hs_err_pid*
+replay_pid*
 
 /compliance/dependencies-without-allowed-license.json
 /compliance/project-licenses-for-check-license-task.json

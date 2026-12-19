@@ -1,10 +1,10 @@
 package com.ekart.notification;
 
-import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -13,20 +13,30 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Component
 public class NotificationDispatcher {
     private static final Logger LOGGER = LoggerFactory.getLogger(NotificationDispatcher.class);
-    private static final int BATCH_SIZE = 1;
-    private static final Duration LEASE_DURATION = Duration.ofMinutes(2);
 
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate transactionTemplate;
     private final NotificationSender notificationSender;
+    private final int batchSize;
+    private final int leaseSeconds;
+    private final int maxAttempts;
 
     public NotificationDispatcher(
             JdbcTemplate jdbcTemplate,
             TransactionTemplate transactionTemplate,
-            NotificationSender notificationSender) {
+            NotificationSender notificationSender,
+            @Value("${ekart.notification.batch-size:1}") int batchSize,
+            @Value("${ekart.notification.lease-seconds:120}") int leaseSeconds,
+            @Value("${ekart.notification.max-attempts:12}") int maxAttempts) {
+        if (batchSize < 1 || leaseSeconds < 30 || maxAttempts < 1) {
+            throw new IllegalArgumentException("Invalid notification batch, lease, or retry limit");
+        }
         this.jdbcTemplate = jdbcTemplate;
         this.transactionTemplate = transactionTemplate;
         this.notificationSender = notificationSender;
+        this.batchSize = batchSize;
+        this.leaseSeconds = leaseSeconds;
+        this.maxAttempts = maxAttempts;
     }
 
     @Scheduled(fixedDelayString = "${ekart.notification.poll-interval:1000}")
@@ -45,7 +55,7 @@ public class NotificationDispatcher {
                     resultSet.getObject("order_id", UUID.class),
                     resultSet.getString("recipient"),
                     resultSet.getString("template"),
-                    UUID.randomUUID()), BATCH_SIZE);
+                    UUID.randomUUID()), batchSize);
             for (Delivery delivery : selected) {
                 jdbcTemplate.update("""
                         UPDATE notification_log
@@ -54,7 +64,7 @@ public class NotificationDispatcher {
                             lease_token = ?,
                             lease_until = now() + make_interval(secs => ?)
                         WHERE event_id = ?
-                        """, delivery.leaseToken(), (int) LEASE_DURATION.toSeconds(), delivery.eventId());
+                        """, delivery.leaseToken(), leaseSeconds, delivery.eventId());
             }
             return selected;
         });
@@ -68,6 +78,9 @@ public class NotificationDispatcher {
         try {
             NotificationSender.DeliveryResult result = notificationSender.send(
                     delivery.eventId(), delivery.orderId(), delivery.recipient(), delivery.template());
+            if (result == null) {
+                throw new IllegalStateException("Notification sender returned no delivery result");
+            }
             transactionTemplate.executeWithoutResult(status -> jdbcTemplate.update("""
                     UPDATE notification_log
                     SET delivery_status = ?, last_error = NULL,
@@ -76,17 +89,18 @@ public class NotificationDispatcher {
                     """, result.simulated() ? "SIMULATED" : "SENT",
                     delivery.eventId(), delivery.leaseToken()));
         } catch (RuntimeException exception) {
-            LOGGER.error("Notification delivery failed for event {}", delivery.eventId(), exception);
+            String errorCode = exception.getClass().getSimpleName();
+            LOGGER.error("Notification delivery failed for event {} ({})", delivery.eventId(), errorCode);
             transactionTemplate.executeWithoutResult(status -> jdbcTemplate.update("""
                     UPDATE notification_log
-                    SET delivery_status = 'QUEUED',
+                    SET delivery_status = CASE WHEN attempts >= ? THEN 'FAILED' ELSE 'QUEUED' END,
                         next_attempt_at = now() + make_interval(secs =>
                             LEAST(300, power(2, LEAST(attempts, 8))::integer)),
-                        last_error = left(?, 2000),
+                        last_error = ?,
                         lease_token = NULL,
                         lease_until = NULL
                     WHERE event_id = ? AND delivery_status = 'PROCESSING' AND lease_token = ?
-                    """, exception.toString(), delivery.eventId(), delivery.leaseToken()));
+                    """, maxAttempts, errorCode, delivery.eventId(), delivery.leaseToken()));
         }
     }
 

@@ -5,11 +5,12 @@ import com.ekart.events.PaymentDeclined;
 import com.ekart.platform.KafkaTopics;
 import com.ekart.platform.OutboxWriter;
 import java.math.BigDecimal;
-import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -18,23 +19,30 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Component
 public class PaymentProcessor {
     private static final Logger LOGGER = LoggerFactory.getLogger(PaymentProcessor.class);
-    private static final int BATCH_SIZE = 1;
-    private static final Duration LEASE_DURATION = Duration.ofMinutes(2);
 
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate transactionTemplate;
     private final PaymentGateway paymentGateway;
     private final OutboxWriter outboxWriter;
+    private final int batchSize;
+    private final int leaseSeconds;
 
     public PaymentProcessor(
             JdbcTemplate jdbcTemplate,
             TransactionTemplate transactionTemplate,
             PaymentGateway paymentGateway,
-            OutboxWriter outboxWriter) {
+            OutboxWriter outboxWriter,
+            @Value("${ekart.payment.batch-size:1}") int batchSize,
+            @Value("${ekart.payment.lease-seconds:120}") int leaseSeconds) {
+        if (batchSize < 1 || leaseSeconds < 30) {
+            throw new IllegalArgumentException("Payment batch size must be positive and lease at least 30 seconds");
+        }
         this.jdbcTemplate = jdbcTemplate;
         this.transactionTemplate = transactionTemplate;
         this.paymentGateway = paymentGateway;
         this.outboxWriter = outboxWriter;
+        this.batchSize = batchSize;
+        this.leaseSeconds = leaseSeconds;
     }
 
     @Scheduled(fixedDelayString = "${ekart.payment.poll-interval:1000}")
@@ -52,7 +60,7 @@ public class PaymentProcessor {
                     resultSet.getObject("order_id", UUID.class),
                     resultSet.getBigDecimal("amount"),
                     resultSet.getString("currency"),
-                    UUID.randomUUID()), BATCH_SIZE);
+                    UUID.randomUUID()), batchSize);
             for (PaymentWork item : selected) {
                 jdbcTemplate.update("""
                         UPDATE payment_attempts
@@ -61,7 +69,7 @@ public class PaymentProcessor {
                             lease_token = ?,
                             lease_until = now() + make_interval(secs => ?)
                         WHERE order_id = ?
-                        """, item.leaseToken(), (int) LEASE_DURATION.toSeconds(), item.orderId());
+                        """, item.leaseToken(), leaseSeconds, item.orderId());
             }
             return selected;
         });
@@ -72,29 +80,14 @@ public class PaymentProcessor {
     }
 
     private void authorize(PaymentWork work) {
+        PaymentGateway.Authorization result;
         try {
-            PaymentGateway.Authorization result =
-                    paymentGateway.authorize(work.orderId(), work.amount(), work.currency());
-            transactionTemplate.executeWithoutResult(status -> {
-                String paymentStatus = result.approved() ? "AUTHORIZED" : "DECLINED";
-                int updated = jdbcTemplate.update("""
-                        UPDATE payment_attempts
-                        SET status = ?, failure_reason = ?, last_error = NULL,
-                            lease_token = NULL, lease_until = NULL
-                        WHERE order_id = ? AND status = 'PROCESSING' AND lease_token = ?
-                        """, paymentStatus, result.reason(), work.orderId(), work.leaseToken());
-                if (updated == 1) {
-                    if (result.approved()) {
-                        outboxWriter.append(KafkaTopics.PAYMENT_AUTHORIZED, work.orderId(),
-                                new PaymentAuthorized(work.orderId(), work.amount(), work.currency()));
-                    } else {
-                        outboxWriter.append(KafkaTopics.PAYMENT_DECLINED, work.orderId(),
-                                new PaymentDeclined(work.orderId(), result.reason()));
-                    }
-                }
-            });
+            result = Objects.requireNonNull(
+                    paymentGateway.authorize(work.orderId(), work.amount(), work.currency()),
+                    "Payment gateway returned no authorization result");
         } catch (RuntimeException exception) {
-            LOGGER.error("Payment authorization attempt failed for order {}", work.orderId(), exception);
+            LOGGER.error("Payment authorization outcome is unknown for order {} ({})",
+                    work.orderId(), exception.getClass().getSimpleName());
             transactionTemplate.executeWithoutResult(status -> jdbcTemplate.update("""
                     UPDATE payment_attempts
                     SET status = 'PENDING',
@@ -104,14 +97,31 @@ public class PaymentProcessor {
                         lease_token = NULL,
                         lease_until = NULL
                     WHERE order_id = ? AND status = 'PROCESSING' AND lease_token = ?
-                    """, exception.toString(), work.orderId(), work.leaseToken()));
+                    """, exception.getClass().getSimpleName(), work.orderId(), work.leaseToken()));
+            return;
         }
+
+        transactionTemplate.executeWithoutResult(status -> {
+            String paymentStatus = result.approved() ? "AUTHORIZED" : "DECLINED";
+            int updated = jdbcTemplate.update("""
+                    UPDATE payment_attempts
+                    SET status = ?, failure_reason = ?, last_error = NULL,
+                        lease_token = NULL, lease_until = NULL
+                    WHERE order_id = ? AND status = 'PROCESSING' AND lease_token = ?
+                    """, paymentStatus, result.reason(), work.orderId(), work.leaseToken());
+            if (updated != 1) {
+                return;
+            }
+            if (result.approved()) {
+                outboxWriter.append(KafkaTopics.PAYMENT_AUTHORIZED, work.orderId(),
+                        new PaymentAuthorized(work.orderId(), work.amount(), work.currency()));
+            } else {
+                outboxWriter.append(KafkaTopics.PAYMENT_DECLINED, work.orderId(),
+                        new PaymentDeclined(work.orderId(), result.reason()));
+            }
+        });
     }
 
-    private record PaymentWork(
-            UUID orderId,
-            BigDecimal amount,
-            String currency,
-            UUID leaseToken) {
+    private record PaymentWork(UUID orderId, BigDecimal amount, String currency, UUID leaseToken) {
     }
 }

@@ -15,21 +15,38 @@ import org.springframework.security.oauth2.core.OAuth2TokenValidator;
 import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
-import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidators;
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.web.SecurityFilterChain;
 
 @Configuration
 @Profile("!local")
 public class ProductionSecurityConfiguration {
-    @Bean
-    JwtDecoder jwtDecoder(
+    private final String issuerUri;
+    private final String audience;
+
+    public ProductionSecurityConfiguration(
             @Value("${EKART_SECURITY_ISSUER_URI:}") String issuerUri,
-            @Value("${EKART_SECURITY_AUDIENCE:}") String audience) {
+            @Value("${EKART_SECURITY_AUDIENCE:}") String audience,
+            @Value("${EKART_DB_URL:}") String databaseUrl,
+            @Value("${KAFKA_SECURITY_PROTOCOL:PLAINTEXT}") String kafkaSecurityProtocol) {
         if (issuerUri.isBlank() || audience.isBlank()) {
             throw new IllegalStateException(
-                    "EKART_SECURITY_ISSUER_URI and EKART_SECURITY_AUDIENCE must be configured outside local profile");
+                    "EKART_SECURITY_ISSUER_URI and EKART_SECURITY_AUDIENCE are required outside the local profile");
         }
+        if (!databaseUrl.contains("sslmode=verify-full")) {
+            throw new IllegalStateException("Production EKART_DB_URL must use sslmode=verify-full");
+        }
+        if ("PLAINTEXT".equalsIgnoreCase(kafkaSecurityProtocol)
+                || "SASL_PLAINTEXT".equalsIgnoreCase(kafkaSecurityProtocol)) {
+            throw new IllegalStateException("Production Kafka connections must use TLS");
+        }
+        this.issuerUri = issuerUri;
+        this.audience = audience;
+    }
+
+    @Bean
+    JwtDecoder jwtDecoder() {
         NimbusJwtDecoder decoder = NimbusJwtDecoder.withIssuerLocation(issuerUri).build();
         OAuth2TokenValidator<Jwt> audienceValidator = token -> token.getAudience().contains(audience)
                 ? OAuth2TokenValidatorResult.success()
@@ -52,8 +69,7 @@ public class ProductionSecurityConfiguration {
                         .requestMatchers(HttpMethod.GET, "/api/v1/inventory/**").hasAuthority("SCOPE_inventory:read")
                         .requestMatchers("/actuator/**").hasAuthority("SCOPE_metrics:read")
                         .anyRequest().authenticated())
-                .oauth2ResourceServer(resourceServer -> resourceServer
-                        .jwt(Customizer.withDefaults()))
+                .oauth2ResourceServer(resourceServer -> resourceServer.jwt(Customizer.withDefaults()))
                 .build();
     }
 }

@@ -21,6 +21,9 @@ public class OutboxWriter {
 
     @Transactional
     public UUID append(String topic, UUID aggregateId, Object payload) {
+        if (topic == null || topic.isBlank() || aggregateId == null || payload == null) {
+            throw new IllegalArgumentException("Outbox topic, aggregate ID, and payload are required");
+        }
         UUID eventId = UUID.randomUUID();
         EventEnvelope<Object> envelope = new EventEnvelope<>(
                 eventId, payload.getClass().getSimpleName(), Instant.now(), payload);

@@ -12,6 +12,10 @@ spring:
     enabled: true
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    properties:
+      security.protocol: ${KAFKA_SECURITY_PROTOCOL:PLAINTEXT}
+      sasl.mechanism: ${KAFKA_SASL_MECHANISM:}
+      sasl.jaas.config: ${KAFKA_SASL_JAAS_CONFIG:}
     producer:
       acks: all
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
@@ -47,7 +51,10 @@ management:
       show-details: never
 ekart:
   outbox:
-    batch-size: ${OUTBOX_BATCH_SIZE:5}
+    batch-size: ${OUTBOX_BATCH_SIZE:10}
+    lease-seconds: ${OUTBOX_LEASE_SECONDS:300}
     poll-interval: ${OUTBOX_POLL_INTERVAL_MS:1000}
   payment:
+    batch-size: ${PAYMENT_BATCH_SIZE:1}
+    lease-seconds: ${PAYMENT_LEASE_SECONDS:120}
     poll-interval: ${PAYMENT_POLL_INTERVAL_MS:1000}

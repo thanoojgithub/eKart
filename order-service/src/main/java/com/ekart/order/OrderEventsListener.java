@@ -6,8 +6,8 @@ import com.ekart.events.InventoryReleaseRequested;
 import com.ekart.events.InventoryReserved;
 import com.ekart.events.OrderCompleted;
 import com.ekart.events.OrderFailed;
-import com.ekart.events.PaymentAuthorized;
 import com.ekart.events.PaymentAuthorizationRequested;
+import com.ekart.events.PaymentAuthorized;
 import com.ekart.events.PaymentDeclined;
 import com.ekart.platform.Inbox;
 import com.ekart.platform.KafkaTopics;
@@ -59,13 +59,12 @@ public class OrderEventsListener {
     }
 
     private void handleInventoryReserved(InventoryReserved event) {
-        OrderPaymentDetails details = jdbcTemplate.query("""
-                SELECT amount, currency FROM orders WHERE id = ? FOR UPDATE
-                """, resultSet -> resultSet.next()
-                ? new OrderPaymentDetails(resultSet.getBigDecimal("amount"), resultSet.getString("currency"))
-                : null, event.orderId());
+        OrderPaymentDetails details = loadOrderDetails(event.orderId());
         if (details == null) {
             throw new IllegalStateException("Inventory decision received for unknown order " + event.orderId());
+        }
+        if (!details.sku().equals(event.sku()) || details.quantity() != event.quantity()) {
+            throw new IllegalStateException("Inventory reservation does not match order " + event.orderId());
         }
         int updated = jdbcTemplate.update("""
                 UPDATE orders SET inventory_status = 'RESERVED'
@@ -79,21 +78,50 @@ public class OrderEventsListener {
     }
 
     private void handleInventoryRejected(InventoryRejected event) {
+        OrderPaymentDetails details = loadOrderDetails(event.orderId());
+        if (details == null || !details.sku().equals(event.sku())) {
+            throw new IllegalStateException("Inventory rejection does not match order " + event.orderId());
+        }
         recordDecision(event.orderId(), "inventory_status", "REJECTED", event.reason());
     }
 
     private void handlePaymentAuthorized(PaymentAuthorized event) {
+        OrderPaymentDetails details = loadOrderDetails(event.orderId());
+        if (details == null
+                || !"RESERVED".equals(details.inventoryStatus())
+                || details.amount().compareTo(event.amount()) != 0
+                || !details.currency().equals(event.currency())) {
+            throw new IllegalStateException("Payment authorization does not match reserved order " + event.orderId());
+        }
         recordDecision(event.orderId(), "payment_status", "AUTHORIZED", null);
     }
 
     private void handlePaymentDeclined(PaymentDeclined event) {
+        OrderPaymentDetails details = loadOrderDetails(event.orderId());
+        if (details == null || !"RESERVED".equals(details.inventoryStatus())) {
+            throw new IllegalStateException("Payment decline received before reservation for order " + event.orderId());
+        }
         recordDecision(event.orderId(), "payment_status", "DECLINED", event.reason());
+    }
+
+    private OrderPaymentDetails loadOrderDetails(UUID orderId) {
+        return jdbcTemplate.query("""
+                SELECT amount, currency, sku, quantity, inventory_status
+                FROM orders WHERE id = ? FOR UPDATE
+                """, resultSet -> resultSet.next()
+                ? new OrderPaymentDetails(
+                        resultSet.getBigDecimal("amount"),
+                        resultSet.getString("currency"),
+                        resultSet.getString("sku"),
+                        resultSet.getInt("quantity"),
+                        resultSet.getString("inventory_status"))
+                : null, orderId);
     }
 
     private void recordDecision(UUID orderId, String column, String decision, String reason) {
         jdbcTemplate.update("""
                 UPDATE orders SET %s = ?, failure_reason = COALESCE(?, failure_reason)
-                WHERE id = ? AND %s IS NULL AND status = 'PENDING'
+                WHERE id = ? AND status = 'PENDING' AND %s IS NULL
                 """.formatted(column, column), decision, reason, orderId);
         maybeFinish(orderId);
     }
@@ -159,6 +187,11 @@ public class OrderEventsListener {
             String status) {
     }
 
-    private record OrderPaymentDetails(java.math.BigDecimal amount, String currency) {
+    private record OrderPaymentDetails(
+            java.math.BigDecimal amount,
+            String currency,
+            String sku,
+            int quantity,
+            String inventoryStatus) {
     }
 }

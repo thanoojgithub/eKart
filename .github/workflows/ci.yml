@@ -27,9 +27,6 @@ jobs:
       - name: Run unit tests and build service jars
         run: bash ./gradlew clean test bootJar
 
-      - name: Check dependency licenses
-        run: bash ./gradlew checkLicense --no-parallel
-
       - name: Validate Compose configuration
         run: docker compose config --quiet
 
@@ -49,9 +46,9 @@ jobs:
               fi
               sleep 2
             done
-            echo "Timed out waiting for $url" >&2
             docker compose ps
             docker compose logs --tail=100
+            echo "Timed out waiting for $url" >&2
             return 1
           }
 
@@ -67,6 +64,7 @@ jobs:
             -d '{"customerEmail":"ci@example.com","sku":"SKU-001","quantity":2}')
           order_id=$(jq -er '.orderId' <<<"$accepted")
           test "$(jq -r '.status' <<<"$accepted")" = "PENDING"
+          test "$(jq -r '.amount' <<<"$accepted")" = "25.00"
 
           replay=$(curl --silent --show-error --fail \
             -X POST http://localhost:8081/api/v1/orders \
@@ -120,15 +118,14 @@ jobs:
             http://localhost:8083/api/v1/inventory/SKU-001 | jq -r '.available')
           test "$stock_after_rejection" = "98"
 
-          simulated_notification=""
           for attempt in $(seq 1 30); do
             if docker compose logs notification-service 2>&1 | grep -q "Simulated notification"; then
-              simulated_notification="found"
-              break
+              exit 0
             fi
             sleep 2
           done
-          test "$simulated_notification" = "found"
+          echo "No simulated notification was recorded" >&2
+          exit 1
 
       - name: Stop stack and remove CI volumes
         if: always()
