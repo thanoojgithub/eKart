@@ -200,13 +200,40 @@ An order that cannot reserve stock reaches terminal order status `FAILED` (with
 an inventory rejection); its stock is not decremented and payment is not
 requested.
 
-The Compose storefront is available at [http://localhost:8080](http://localhost:8080).
-It fetches product SKUs and prices from the order service, submits only SKU and
-quantity (plus the local-demo email), and follows the returned order reference
-until the state is terminal. A completed page states that payment is authorized,
-not captured. The UI's API calls are same-origin through Nginx; the catalog is
-public for browsing, while production order creation and reads use the configured
-OIDC access token.
+### Storefront UI flow
+
+The Compose storefront is available at
+[http://localhost:8080](http://localhost:8080). The browser uses the UI and API
+on the same origin; Nginx serves the single-page application and forwards `/api/`
+requests to `order-service`.
+
+1. Opening the storefront calls `GET /api/v1/catalog`. The endpoint returns only
+   active SKU, unit price and currency values. The current catalog has no
+   product names, descriptions or image URLs, so the UI displays the real SKU
+   and price with decorative artwork; it does not invent product details. The
+   UI does not show stock availability.
+2. Select a SKU and quantity from 1 to 10,000. The displayed total is an
+   estimate for convenience; the browser sends no price or total, and
+   `order-service` calculates the authoritative amount from its catalog.
+3. In the local Compose profile, enter an email address. No account or payment
+   method is collected; the development gateway simulates authorization and
+   the notification service records simulated delivery in its logs/database.
+   In an OIDC build, sign in and use an account with a verified email claim; the
+   UI sends the bearer token and does not send `customerEmail` in the request
+   body.
+4. Submitting creates a UUID idempotency key and sends
+   `POST /api/v1/orders`. The service responds `202 Accepted` with a `PENDING`
+   order. The UI navigates to `/orders/{orderId}` and retrieves status from
+   `GET /api/v1/orders/{orderId}`. If the POST has an ambiguous network failure,
+   Retry order reuses the same key while the page remains loaded; reloading the
+   page starts a new submission key.
+5. While the status is `PENDING`, the page polls every two seconds, increasing
+   the delay up to ten seconds. Polling stops at `COMPLETED` or `FAILED`; a
+   temporary status-fetch error can be retried from the page. A failed checkout
+   is shown as failed rather than as a confirmation.
+6. `COMPLETED` means inventory is reserved and payment is authorized. It does
+   not mean that funds were captured or goods were fulfilled. An inventory
+   rejection can result in `FAILED` without requesting payment.
 
 ### HTTP endpoints
 
@@ -272,7 +299,10 @@ docker build `
 
 The production image still needs TLS termination, a reachable OIDC provider and
 the production backend's security configuration; the local Compose profile is
-not a production identity setup.
+not a production identity setup. The bundled Nginx configuration proxies to
+`order-service:8081`; in another deployment environment, make that DNS name
+reachable on the UI container's network or adjust
+`docker/nginx/default.conf` to the backend's service address.
 
 The checked-in wrapper downloads Gradle 9.4.1 and verifies the configured
 distribution checksum. An installed Gradle 9.4.1 can also be used:
@@ -295,7 +325,13 @@ docker compose up --build -d
 docker compose ps
 ```
 
-Wait until PostgreSQL, Kafka and all four services report healthy:
+The `web-ui` service waits for `order-service` readiness and has its own
+`/healthz` container health check. When it is healthy, open
+[http://localhost:8080](http://localhost:8080). The app containers are published
+only on loopback.
+
+Use the following PowerShell checks to wait for the four Spring services and the
+UI. `docker compose ps` also shows the PostgreSQL and Kafka health checks:
 
 ```powershell
 $ports = 8081, 8082, 8083, 8084
@@ -322,7 +358,56 @@ for ($attempt = 0; $attempt -lt 90; $attempt++) {
 if (-not $allReady) {
     throw "One or more eKart services did not become ready."
 }
+
+$uiReady = $false
+for ($attempt = 0; $attempt -lt 30; $attempt++) {
+    try {
+        $uiHealth = Invoke-WebRequest `
+            -UseBasicParsing `
+            -Uri "http://localhost:8080/healthz" `
+            -TimeoutSec 3
+        if ($uiHealth.StatusCode -eq 200 -and $uiHealth.Content.Trim() -eq "ok") {
+            $uiReady = $true
+            break
+        }
+    } catch {
+        $uiReady = $false
+    }
+    Start-Sleep -Seconds 2
+}
+if (-not $uiReady) {
+    throw "The eKart storefront did not become ready."
+}
 ```
+
+For a browser smoke run, open the storefront, select an item, enter an email
+for local mode, choose a quantity and submit. The order page updates
+asynchronously until it shows `COMPLETED` or `FAILED`.
+
+### Run the UI with Vite during frontend development
+
+The Compose deployment above serves the built UI through Nginx. To use Vite's
+hot reload instead, first create `.env` as described above, then start the
+backend dependencies and services from the repository root:
+
+```powershell
+docker compose up -d postgres kafka order-service inventory-service payment-service notification-service
+```
+
+With Node.js 22 and npm installed, use a second PowerShell terminal to install
+the locked UI dependencies and start the Vite development server:
+
+```powershell
+Push-Location .\web-ui
+npm.cmd ci
+npm.cmd run dev -- --host 127.0.0.1
+```
+
+Open [http://localhost:5173](http://localhost:5173). Vite defaults to local
+demo authentication in development and proxies `/api/` to
+`http://127.0.0.1:8081`. The Compose UI uses the same local-only mode. Do not
+use local mode for a production deployment; configure the OIDC build settings
+described above.
 
 Inspect service logs with `docker compose logs -f order-service` (replace the
 service name as needed). Stop the stack with:
